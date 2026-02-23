@@ -1,0 +1,6 @@
+google-genai
+streamlit>=1.30.0
+pyodbc
+python-dotenv
+pandas
+mcp
