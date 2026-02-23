@@ -251,11 +251,81 @@ def get_schema(table_name: Optional[str] = None, db_name: str = "DB1", database:
         return f"Error fetching schema: {e}"
 
 
+def get_table_summary(db_name: str = "DB1", database: str = None) -> str:
+    """
+    Return a compact table listing: names, row counts, and FK relationships.
+    No column details — keeps token count small for LLM system prompts.
+    Claude can call get_schema_info() on-demand for column details.
+    """
+    try:
+        conn = _get_connection(db_name, database=database)
+        cursor = conn.cursor()
+
+        # Table names + row counts
+        cursor.execute(
+            """
+            SELECT s.name, t.name, SUM(p.rows)
+            FROM sys.tables t
+            JOIN sys.schemas s ON t.schema_id = s.schema_id
+            JOIN sys.partitions p ON t.object_id = p.object_id
+            WHERE p.index_id IN (0, 1)
+            GROUP BY s.name, t.name
+            ORDER BY s.name, t.name
+            """
+        )
+        tables: dict[str, int] = {}
+        for tbl_schema, tbl_name, cnt in cursor.fetchall():
+            tables[f"{tbl_schema}.{tbl_name}"] = cnt or 0
+
+        if not tables:
+            conn.close()
+            return "No base tables found."
+
+        # FK relationships
+        fk_lines: dict[str, list[str]] = {}
+        try:
+            cursor.execute(
+                """
+                SELECT
+                    fk_s.name, fk_t.name, fk_c.name,
+                    pk_s.name, pk_t.name, pk_c.name
+                FROM sys.foreign_key_columns fkc
+                JOIN sys.tables  fk_t ON fkc.parent_object_id     = fk_t.object_id
+                JOIN sys.schemas fk_s ON fk_t.schema_id           = fk_s.schema_id
+                JOIN sys.columns fk_c ON fkc.parent_object_id     = fk_c.object_id
+                                     AND fkc.parent_column_id     = fk_c.column_id
+                JOIN sys.tables  pk_t ON fkc.referenced_object_id = pk_t.object_id
+                JOIN sys.schemas pk_s ON pk_t.schema_id           = pk_s.schema_id
+                JOIN sys.columns pk_c ON fkc.referenced_object_id = pk_c.object_id
+                                     AND fkc.referenced_column_id = pk_c.column_id
+                ORDER BY fk_s.name, fk_t.name
+                """
+            )
+            for fk_s, fk_t, fk_c, pk_s, pk_t, pk_c in cursor.fetchall():
+                key = f"{fk_s}.{fk_t}"
+                fk_lines.setdefault(key, []).append(f"{fk_c}:{pk_s}.{pk_t}")
+        except Exception:
+            pass
+
+        conn.close()
+
+        lines = []
+        for tbl, cnt in tables.items():
+            fks = fk_lines.get(tbl, [])
+            fk_part = " → " + ", ".join(fks) if fks else ""
+            lines.append(f"{tbl}({cnt:,}){fk_part}")
+        return "\n".join(lines)
+
+    except Exception as e:
+        return f"Error: {e}"
+
+
 def get_all_schemas(db_name: str = "DB1") -> dict[str, str]:
     """
-    Discover every accessible user database on the server and return its schema.
-    Databases or tables the user cannot read are silently skipped.
-    Returns {sql_database_name: schema_str}.
+    Discover every accessible user database on the server and return a compact
+    table summary (names, row counts, FKs — no column details) for each.
+    Databases the user cannot read are silently skipped.
+    Returns {sql_database_name: compact_summary_str}.
     """
     databases = list_databases(db_name=db_name)
     result: dict[str, str] = {}
@@ -263,10 +333,9 @@ def get_all_schemas(db_name: str = "DB1") -> dict[str, str]:
         if sql_db.startswith("Error"):
             continue
         try:
-            schema = get_schema(db_name=db_name, database=sql_db)
-            # get_schema() returns an error string on failure — skip those too
-            if schema and not schema.startswith("Error") and "No base tables found" not in schema:
-                result[sql_db] = schema
+            summary = get_table_summary(db_name=db_name, database=sql_db)
+            if summary and not summary.startswith("Error") and "No base tables found" not in summary:
+                result[sql_db] = summary
         except Exception:
             # No access or other transient error — skip this database silently
             continue

@@ -1,7 +1,7 @@
 """
 Natural Language MSSQL Query Assistant
-Streamlit chat UI powered by Gemini + MCP tools.
-Supports multiple MSSQL databases simultaneously — Gemini queries whichever
+Streamlit chat UI powered by Claude (Anthropic) + MCP tools.
+Supports multiple MSSQL databases simultaneously — Claude queries whichever
 database(s) are needed to answer each question.
 """
 
@@ -12,8 +12,8 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from google import genai
-from google.genai import types
+import anthropic
+import logging
 import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
@@ -24,6 +24,14 @@ from db import configured_databases, get_all_schemas, test_connection
 
 load_dotenv()
 
+logging.basicConfig(
+    stream=sys.stderr,
+    level=logging.DEBUG,
+    format="[APP] %(asctime)s %(levelname)s  %(message)s",
+    datefmt="%H:%M:%S",
+)
+log = logging.getLogger(__name__)
+
 # ─── Config ────────────────────────────────────────────────────────────────────
 st.set_page_config(
     page_title="NL SQL Query",
@@ -31,9 +39,10 @@ st.set_page_config(
     layout="wide",
 )
 
-MODEL      = "gemini-2.5-flash"
-MAX_LOOP   = 10
-MCP_SERVER = str(Path(__file__).parent / "mcp_server.py")
+MODEL            = "claude-sonnet-4-6"
+MAX_LOOP         = 10
+MCP_SERVER       = str(Path(__file__).parent / "mcp_server.py")
+MAX_SCHEMA_CHARS = 80_000   # ~20k tokens — keeps total system prompt well under 30k
 
 
 # ─── MCP helpers ───────────────────────────────────────────────────────────────
@@ -57,13 +66,13 @@ def _mcp_params() -> StdioServerParameters:
     )
 
 
-def _mcp_to_gemini(tool) -> dict:
+def _mcp_to_anthropic(tool) -> dict:
     schema = {k: v for k, v in (tool.inputSchema or {}).items()
               if k not in ("$schema", "title")}
     return {
-        "name":        tool.name,
-        "description": tool.description or "",
-        "parameters":  schema,
+        "name":         tool.name,
+        "description":  tool.description or "",
+        "input_schema": schema,
     }
 
 
@@ -135,7 +144,13 @@ def _build_system_prompt(schemas: dict[str, dict[str, str]]) -> str:
             sections.append(f"=== {conn} / {sql_db} ===\n{schema}")
     schema_text = "\n\n".join(sections)
 
-    return f"""You are an expert Microsoft SQL Server (T-SQL) data analyst for a school's Student Information Management System (SIMS).
+    if len(schema_text) > MAX_SCHEMA_CHARS:
+        schema_text = schema_text[:MAX_SCHEMA_CHARS] + (
+            f"\n\n... (truncated — {len(sections)} databases loaded, "
+            "call get_schema_info to inspect any specific table)"
+        )
+
+    return f"""You are an expert Microsoft SQL Server (T-SQL) data analyst for Sunmarke school's Student Information Management System (SIMS).
 
 Domain knowledge:
 - The databases contain student records: demographics, admissions, attendance, courses, enrollments, and grades.
@@ -164,83 +179,104 @@ Rules:
     {{"ok": false, "error": "..."}}
   Parse this and explain results clearly. Mention if was_limited is true.
 - If a query fails, analyse the error and try a corrected version before giving up.
-- Use get_schema_info for detailed column inspection when the full schema is unclear.
+- Before writing a query, call get_schema_info for any table you need column details on.
+  The summary below shows table names and relationships only — column names are NOT listed here.
 
-ALL AVAILABLE DATABASE SCHEMAS (includes row counts and foreign key relationships):
+DATABASE TABLES (table names, row counts, foreign key relationships):
+(Call get_schema_info with db_name + sql_database + table_name to get column details before querying)
 {schema_text}"""
 
 
 # ─── Core query loop ───────────────────────────────────────────────────────────
 
+def _count_tokens_approx(text: str) -> int:
+    """Rough token estimate: ~4 chars per token."""
+    return len(text) // 4
+
+
 async def _async_run_query(
     user_input: str,
-    gemini_messages: list,
-    schemas: dict[str, str],
+    anthropic_messages: list,
+    schemas: dict[str, dict[str, str]],
 ) -> tuple[str, list[dict], list]:
-    """Full Gemini + MCP loop — one MCP subprocess per call, all DBs available."""
+    """Full Claude + MCP loop — one MCP subprocess per call, all DBs available."""
+    system_prompt = _build_system_prompt(schemas)
+    sys_tokens    = _count_tokens_approx(system_prompt)
+    log.info("Starting query | system prompt ~%d tokens", sys_tokens)
+
     async with stdio_client(_mcp_params()) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
 
-            mcp_tools    = await session.list_tools()
-            gemini_tools = [_mcp_to_gemini(t) for t in mcp_tools.tools]
+            mcp_tools = await session.list_tools()
+            tools     = [_mcp_to_anthropic(t) for t in mcp_tools.tools]
+            log.info("MCP session ready | tools available: %s", [t["name"] for t in tools])
 
-            client   = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
-            messages = list(gemini_messages)
-            messages.append(types.Content(
-                role="user", parts=[types.Part(text=user_input)]
-            ))
+            client   = anthropic.AsyncAnthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
+            messages = list(anthropic_messages)
+            messages.append({"role": "user", "content": user_input})
             steps: list[dict] = []
             final_text = ""
 
-            tool_config = types.Tool(function_declarations=gemini_tools)
+            for turn in range(MAX_LOOP):
+                # Rough input token estimate
+                input_tokens  = sys_tokens + _count_tokens_approx(str(messages))
+                log.info("Turn %d | sending to Claude (~%d input tokens)", turn + 1, input_tokens)
 
-            for _ in range(MAX_LOOP):
-                response = await client.aio.models.generate_content(
+                response = await client.messages.create(
                     model=MODEL,
-                    contents=messages,
-                    config=types.GenerateContentConfig(
-                        system_instruction=_build_system_prompt(schemas),
-                        tools=[tool_config],
-                    ),
+                    max_tokens=8096,
+                    system=system_prompt,
+                    tools=tools,
+                    messages=messages,
                 )
 
-                candidate = response.candidates[0]
-                messages.append(candidate.content)
+                out_tokens = response.usage.output_tokens
+                in_tokens  = response.usage.input_tokens
+                log.info("Turn %d | Claude responded | input=%d output=%d tokens | stop=%s",
+                         turn + 1, in_tokens, out_tokens, response.stop_reason)
 
-                fn_calls = [p for p in candidate.content.parts if p.function_call]
+                messages.append({"role": "assistant", "content": response.content})
 
-                if not fn_calls:
-                    final_text = response.text or ""
+                tool_uses = [b for b in response.content if b.type == "tool_use"]
+
+                if not tool_uses:
+                    text_blocks = [b for b in response.content if b.type == "text"]
+                    final_text  = "\n".join(b.text for b in text_blocks)
+                    log.info("Done — final answer ready (%d chars)", len(final_text))
                     break
 
-                fn_responses = []
-                for part in fn_calls:
-                    fc        = part.function_call
-                    tool_args = dict(fc.args) if fc.args else {}
-                    mcp_result  = await session.call_tool(fc.name, tool_args)
+                log.info("Turn %d | Claude wants %d tool call(s): %s",
+                         turn + 1, len(tool_uses), [tu.name for tu in tool_uses])
+
+                tool_results = []
+                for tu in tool_uses:
+                    tool_args   = tu.input or {}
+                    log.info("  → calling MCP tool: %s(%s)", tu.name,
+                             ", ".join(f"{k}={v!r}" for k, v in tool_args.items() if k != "query"))
+                    mcp_result  = await session.call_tool(tu.name, tool_args)
                     result_text = "\n".join(
                         c.text for c in mcp_result.content if hasattr(c, "text")
                     )
-                    steps.append(_parse_tool_result(fc.name, tool_args, result_text))
-                    fn_responses.append(types.Part(
-                        function_response=types.FunctionResponse(
-                            name=fc.name,
-                            response={"result": result_text},
-                        )
-                    ))
+                    log.info("  ← tool result: %d chars", len(result_text))
+                    steps.append(_parse_tool_result(tu.name, tool_args, result_text))
+                    tool_results.append({
+                        "type":        "tool_result",
+                        "tool_use_id": tu.id,
+                        "content":     result_text,
+                    })
 
-                messages.append(types.Content(role="user", parts=fn_responses))
+                messages.append({"role": "user", "content": tool_results})
 
     return final_text, steps, messages
 
 
 def run_query(
     user_input: str,
-    gemini_messages: list,
-    schemas: dict[str, str],
+    anthropic_messages: list,
+    schemas: dict[str, dict[str, str]],
 ) -> tuple[str, list[dict], list]:
-    return _run_async(_async_run_query(user_input, gemini_messages, schemas))
+    return _run_async(_async_run_query(user_input, anthropic_messages, schemas))
 
 
 # ─── Rendering helpers ─────────────────────────────────────────────────────────
@@ -403,12 +439,24 @@ else:
             st.write(prompt)
 
         with st.chat_message("assistant"):
-            with st.spinner("Thinking…"):
-                response_text, steps, new_claude_msgs = run_query(
-                    prompt,
-                    st.session_state.claude_messages,
-                    st.session_state.schemas,
-                )
+            status = st.status("Thinking…", expanded=True)
+            with status:
+                st.write("Connecting to MCP server and reading tools…")
+            response_text, steps, new_claude_msgs = run_query(
+                prompt,
+                st.session_state.claude_messages,
+                st.session_state.schemas,
+            )
+            # Show a compact debug summary in the status box
+            system_prompt = _build_system_prompt(st.session_state.schemas)
+            sys_tok = _count_tokens_approx(system_prompt)
+            history_tok = _count_tokens_approx(str(new_claude_msgs))
+            n_tools = len(steps)
+            status.update(
+                label=f"Done — {n_tools} tool call(s) | ~{sys_tok:,} system tokens | ~{history_tok:,} history tokens",
+                state="complete",
+                expanded=False,
+            )
             render_steps(steps, expanded=True)
             st.write(response_text)
 

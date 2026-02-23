@@ -12,6 +12,7 @@ Run standalone (stdio transport):
     python mcp_server.py
 """
 
+import logging
 import sys
 from pathlib import Path
 
@@ -26,6 +27,15 @@ import os
 from datetime import date, datetime
 from decimal import Decimal
 
+# Log to stderr only — stdout is reserved for MCP JSON-RPC protocol
+logging.basicConfig(
+    stream=sys.stderr,
+    level=logging.DEBUG,
+    format="[MCP] %(asctime)s %(levelname)s  %(message)s",
+    datefmt="%H:%M:%S",
+)
+log = logging.getLogger(__name__)
+
 from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
 
@@ -36,6 +46,7 @@ load_dotenv()
 mcp = FastMCP("MSSQL Query Tools")
 
 _AVAILABLE_DBS = configured_databases()
+log.info("MCP server started. Configured connections: %s", _AVAILABLE_DBS)
 
 
 def _safe(v) -> object:
@@ -71,10 +82,13 @@ def list_server_databases(db_name: str) -> str:
         db_name: Named connection to use (e.g. "DB1" or "DB2") — connects to the
                  server and lists databases from there.
     """
+    log.info("list_server_databases(db_name=%r)", db_name)
     err = _validate_db(db_name)
     if err:
+        log.warning("  invalid db_name: %s", err)
         return err
     dbs = list_databases(db_name=db_name)
+    log.info("  found %d database(s): %s", len(dbs), dbs)
     return "\n".join(dbs) if dbs else "No user databases found."
 
 
@@ -88,14 +102,18 @@ def get_schema_info(db_name: str, sql_database: str = "", table_name: str = "") 
         sql_database: Name of the SQL database to inspect (e.g. "SalesDB"). Required.
         table_name:   Optional — specific table to inspect. Leave empty for all tables.
     """
+    log.info("get_schema_info(db_name=%r, sql_database=%r, table_name=%r)", db_name, sql_database, table_name)
     err = _validate_db(db_name)
     if err:
+        log.warning("  invalid db_name: %s", err)
         return err
-    return get_schema(
+    result = get_schema(
         table_name.strip() or None,
         db_name=db_name,
         database=sql_database or None,
     )
+    log.info("  schema fetched: %d chars", len(result))
+    return result
 
 
 @mcp.tool()
@@ -114,15 +132,21 @@ def execute_sql(db_name: str, sql_database: str, query: str, explanation: str = 
         query:        T-SQL SELECT query to execute.
         explanation:  One-line description of what this query retrieves.
     """
+    log.info("execute_sql(db_name=%r, sql_database=%r)", db_name, sql_database)
+    log.debug("  explanation: %s", explanation)
+    log.debug("  query: %s", query.strip())
     err = _validate_db(db_name)
     if err:
+        log.warning("  invalid db_name: %s", err)
         return json.dumps({"ok": False, "error": err})
 
     result = execute_sql_query(query, db_name=db_name, database=sql_database or None)
 
     if "error" in result:
+        log.error("  query failed: %s", result["error"])
         return json.dumps({"ok": False, "error": result["error"]})
 
+    log.info("  query OK — %d row(s) returned%s", result["row_count"], " (limited)" if result["was_limited"] else "")
     safe_rows = [
         {k: _safe(v) for k, v in row.items()} for row in result["rows"]
     ]
